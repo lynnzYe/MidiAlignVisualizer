@@ -1,5 +1,6 @@
-import React, { useRef, useEffect, useCallback } from "react";
-import { AlignmentRangeMarks, MidiData, ViewState, MidiNote } from "../types";
+import React, { useRef, useLayoutEffect, useCallback, useMemo } from "react";
+import { createNoteTimeIndex, timeBound } from "../services/timeIndex";
+import { AlignmentRangeMarks, MidiData, MidiGridLine, ViewState, MidiNote } from "../types";
 
 interface PianoRollProps {
   data: MidiData | null;
@@ -37,6 +38,8 @@ const PianoRoll: React.FC<PianoRollProps> = ({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
+  const noteIndex = useMemo(() => createNoteTimeIndex(data?.notes ?? []), [data]);
+
   const NOTES_IN_OCTAVE = 12;
   const BLACK_KEYS = [1, 3, 6, 8, 10];
   const C_MAJOR_NOTES = [0, 2, 4, 5, 7, 9, 11];
@@ -56,7 +59,7 @@ const PianoRoll: React.FC<PianoRollProps> = ({
         (canvasRef.current.height - y) / viewState.zoomY;
 
       return (
-        data.notes.find(
+        noteIndex.range(time, time).find(
           (note) =>
             time >= note.start &&
             time <= note.start + note.duration &&
@@ -64,7 +67,7 @@ const PianoRoll: React.FC<PianoRollProps> = ({
         ) ?? null
       );
     },
-    [data, viewState],
+    [data, noteIndex, viewState],
   );
 
   const draw = useCallback(() => {
@@ -108,8 +111,9 @@ const PianoRoll: React.FC<PianoRollProps> = ({
 
     const endTime = scrollX + width / zoomX;
     const visibleGridLines =
-      data?.gridLines.filter(
-        (line) => line.time >= scrollX - 0.01 && line.time <= endTime + 0.01,
+      data?.gridLines.slice(
+        timeBound<MidiGridLine>(data.gridLines, scrollX - 0.01, (line) => line.time),
+        timeBound<MidiGridLine>(data.gridLines, endTime + 0.01, (line) => line.time, true),
       ) ?? [];
 
     if (visibleGridLines.length > 0) {
@@ -187,7 +191,8 @@ const PianoRoll: React.FC<PianoRollProps> = ({
 
     // 2. Draw Notes
     if (data) {
-      data.notes.forEach((note) => {
+      noteIndex.range(scrollX, endTime).forEach((note) => {
+        if (note.pitch < startMidi || note.pitch > endMidi) return;
         const x = (note.start - scrollX) * zoomX;
         const w = note.duration * zoomX;
         const y = height - (note.pitch - scrollY + 1) * zoomY;
@@ -253,6 +258,7 @@ const PianoRoll: React.FC<PianoRollProps> = ({
     }
   }, [
     data,
+    noteIndex,
     unmappedNoteIds,
     viewState,
     selectedNoteId,
@@ -261,20 +267,29 @@ const PianoRoll: React.FC<PianoRollProps> = ({
     rangeMarks,
   ]);
 
-  useEffect(() => {
-    const handleResize = () => {
-      if (containerRef.current && canvasRef.current) {
-        canvasRef.current.width = containerRef.current.clientWidth;
-        canvasRef.current.height = containerRef.current.clientHeight;
-        draw();
-      }
-    };
-    window.addEventListener("resize", handleResize);
-    handleResize();
-    return () => window.removeEventListener("resize", handleResize);
+  const drawRef = useRef(draw);
+  useLayoutEffect(() => {
+    drawRef.current = draw;
+    draw();
   }, [draw]);
 
-  useEffect(() => draw(), [draw]);
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    const canvas = canvasRef.current;
+    if (!container || !canvas) return;
+    const resize = () => {
+      const width = container.clientWidth;
+      const height = container.clientHeight;
+      if (canvas.width === width && canvas.height === height) return;
+      canvas.width = width;
+      canvas.height = height;
+      drawRef.current();
+    };
+    const observer = new ResizeObserver(resize);
+    observer.observe(container);
+    resize();
+    return () => observer.disconnect();
+  }, []);
 
   const handleWheel = (e: React.WheelEvent) => {
     const canvas = canvasRef.current;

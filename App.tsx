@@ -3,6 +3,7 @@ import React, {
   useCallback,
   useRef,
   useEffect,
+  useLayoutEffect,
   useMemo,
 } from "react";
 import {
@@ -25,6 +26,7 @@ import {
   sortAlignmentTuples,
 } from "./services/midiService";
 import PianoRoll from "./components/PianoRoll";
+import { createNoteTimeIndex, timeBound } from "./services/timeIndex";
 import {
   Upload,
   Trash2,
@@ -97,15 +99,10 @@ const getUnmappedNoteIds = (
     }
   });
 
-  const maxNoteId = midi.notes.reduce(
-    (maxId, note) => Math.max(maxId, note.id),
-    -1,
-  );
-  const noteIds = new Set(midi.notes.map((note) => note.id));
   const unmapped = new Set<number>();
-  for (let id = 0; id <= maxNoteId; id += 1) {
-    if (noteIds.has(id) && !matched.has(id)) unmapped.add(id);
-  }
+  midi.notes.forEach((note) => {
+    if (!matched.has(note.id)) unmapped.add(note.id);
+  });
   return unmapped;
 };
 
@@ -182,6 +179,7 @@ const App: React.FC = () => {
   const [playheadTime, setPlayheadTime] = useState(0);
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const alignmentCanvasRef = useRef<HTMLCanvasElement>(null);
   const scorePanelRef = useRef<HTMLDivElement>(null);
   const perfPanelRef = useRef<HTMLDivElement>(null);
   const requestRef = useRef<number>(null);
@@ -227,16 +225,15 @@ const App: React.FC = () => {
 
   // Load defaults on mount
   useEffect(() => {
+    let cancelled = false;
     const loadDefaults = async () => {
-      // Assuming these files exist in the public folder
-      const sMidi = await loadMidiFromUrl("/MidiAlignVisualizer/score.mid");
-      const pMidi = await loadMidiFromUrl("/MidiAlignVisualizer/perf.mid");
-      const align = await loadAlignmentCsvFromUrl(
-        "/MidiAlignVisualizer/alignment.csv",
-      );
-      const gtalign = await loadAlignmentCsvFromUrl(
-        "/MidiAlignVisualizer/gt_alignment.csv",
-      );
+      const [sMidi, pMidi, align, gtalign] = await Promise.all([
+        loadMidiFromUrl("/MidiAlignVisualizer/score.mid"),
+        loadMidiFromUrl("/MidiAlignVisualizer/perf.mid"),
+        loadAlignmentCsvFromUrl("/MidiAlignVisualizer/alignment.csv"),
+        loadAlignmentCsvFromUrl("/MidiAlignVisualizer/gt_alignment.csv"),
+      ]);
+      if (cancelled) return;
 
       if (sMidi) setScoreMidi(sMidi);
       if (pMidi) setPerfMidi(pMidi);
@@ -247,6 +244,7 @@ const App: React.FC = () => {
       if (gtalign.length > 0) setGtAlignment(gtalign);
     };
     loadDefaults();
+    return () => { cancelled = true; };
   }, []);
 
   // Unmapped detection logic
@@ -273,6 +271,13 @@ const App: React.FC = () => {
     return new Map(scoreMidi?.notes.map((note) => [note.id, note]) ?? []);
   }, [scoreMidi]);
 
+  const perfNoteById = useMemo(
+    () => new Map(perfMidi?.notes.map((note) => [note.id, note]) ?? []),
+    [perfMidi],
+  );
+  const scoreTimeIndex = useMemo(() => createNoteTimeIndex(scoreMidi?.notes ?? []), [scoreMidi]);
+  const perfTimeIndex = useMemo(() => createNoteTimeIndex(perfMidi?.notes ?? []), [perfMidi]);
+
   const matchedAlignment = useMemo(
     () => alignment.filter(isMatchedAlignmentTuple),
     [alignment],
@@ -282,6 +287,34 @@ const App: React.FC = () => {
     () => gtAlignment.filter(isMatchedAlignmentTuple),
     [gtAlignment],
   );
+
+  // Preserve the original first-match behavior for one-to-many alignments.
+  const buildPairIndex = (pairs: AlignmentTuple[]) => {
+    const byScore = new Map<number, AlignmentTuple>();
+    const byPerf = new Map<number, AlignmentTuple>();
+    const keys = new Set<string>();
+    pairs.forEach((pair) => {
+      if (!byScore.has(pair.scoreId)) byScore.set(pair.scoreId, pair);
+      if (!byPerf.has(pair.perfId)) byPerf.set(pair.perfId, pair);
+      keys.add(pairKey(pair.scoreId, pair.perfId));
+    });
+    return { byScore, byPerf, keys };
+  };
+  const pairIndex = useMemo(() => buildPairIndex(matchedAlignment), [matchedAlignment]);
+  const gtPairIndex = useMemo(() => buildPairIndex(matchedGtAlignment), [matchedGtAlignment]);
+
+  const alignmentConnections = useMemo(() => {
+    const connections = matchedAlignment.flatMap((pair) => {
+      const score = scoreNoteById.get(pair.scoreId);
+      const perf = perfNoteById.get(pair.perfId);
+      if (!score || !perf) return [];
+      const color = gtPairIndex.keys.has(pairKey(pair.scoreId, pair.perfId))
+        ? "#10b981" : matchedGtAlignment.length ? "#facc15" : "#4ade80";
+      return [{ score, perf, color }];
+    });
+    // Index by score onset for viewport queries, independent of pan/zoom.
+    return connections.sort((a, b) => a.score.start - b.score.start);
+  }, [matchedAlignment, scoreNoteById, perfNoteById, gtPairIndex, matchedGtAlignment.length]);
 
   const pitchMismatchStats = useMemo(
     () => getPitchMismatchStats(scoreMidi, perfMidi, alignment),
@@ -483,6 +516,7 @@ const App: React.FC = () => {
 
   // Playback Loop
   useEffect(() => {
+    if (!playback.isPlaying) return;
     const animate = (time: number) => {
       const currentPlayback = playbackRef.current;
       if (currentPlayback.isPlaying) {
@@ -504,15 +538,10 @@ const App: React.FC = () => {
             scrollX: currentPos - anchorX / prev.zoomX,
           }));
           if (syncScroll) {
-            const sNote = scoreMidi?.notes.find(
-              (n) =>
-                n.start <= currentPos && n.start + n.duration >= currentPos,
-            );
+            const sNote = scoreTimeIndex.range(currentPos, currentPos)[0];
             if (sNote) {
-              const pId = matchedAlignment.find(
-                (a) => a.scoreId === sNote.id,
-              )?.perfId;
-              const pNote = perfMidi?.notes.find((n) => n.id === pId);
+              const pId = pairIndex.byScore.get(sNote.id)?.perfId;
+              const pNote = pId === undefined ? undefined : perfNoteById.get(pId);
               if (pNote && pId !== -1)
                 setPerfViewState((prev) => ({
                   ...prev,
@@ -526,15 +555,10 @@ const App: React.FC = () => {
             scrollX: currentPos - anchorX / prev.zoomX,
           }));
           if (syncScroll) {
-            const pNote = perfMidi?.notes.find(
-              (n) =>
-                n.start <= currentPos && n.start + n.duration >= currentPos,
-            );
+            const pNote = perfTimeIndex.range(currentPos, currentPos)[0];
             if (pNote) {
-              const sId = matchedAlignment.find(
-                (a) => a.perfId === pNote.id,
-              )?.scoreId;
-              const sNote = scoreMidi?.notes.find((n) => n.id === sId);
+              const sId = pairIndex.byPerf.get(pNote.id)?.scoreId;
+              const sNote = sId === undefined ? undefined : scoreNoteById.get(sId);
               if (sNote && sId !== -1)
                 setScoreViewState((prev) => ({
                   ...prev,
@@ -548,7 +572,8 @@ const App: React.FC = () => {
     };
     requestRef.current = requestAnimationFrame(animate);
     return () => cancelAnimationFrame(requestRef.current!);
-  }, [syncScroll, scoreMidi, perfMidi, matchedAlignment, anchorX]);
+  }, [playback.isPlaying, syncScroll, scoreMidi, perfMidi, scoreTimeIndex, perfTimeIndex,
+      pairIndex, scoreNoteById, perfNoteById, anchorX]);
 
   useEffect(() => () => stopMidiPlayback(), []);
 
@@ -704,128 +729,67 @@ const App: React.FC = () => {
     if (gtInputRef.current) gtInputRef.current.value = "";
   };
 
-  const renderedLines = useMemo(() => {
-    if (
-      visibility === "none" ||
-      !scoreMidi ||
-      !perfMidi ||
-      !containerRef.current
-    )
-      return null;
-    const panelH = containerSize.height / 2;
-    const opacity = visibility === "half" ? 0.3 : 1;
-    const lines: React.ReactElement[] = [];
+  // One canvas replaces thousands of animated SVG elements. All musical data
+  // stays intact; only drawing is culled, and the drag preview remains SVG.
+  useLayoutEffect(() => {
+    const canvas = alignmentCanvasRef.current;
+    if (!canvas) return;
+    const { width, height } = containerSize;
+    if (canvas.width !== Math.round(width)) canvas.width = Math.round(width);
+    if (canvas.height !== Math.round(height)) canvas.height = Math.round(height);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, width, height);
+    if (visibility === "none" || !width || !height) return;
 
-    matchedAlignment.forEach((pair, idx) => {
-      const sNote = scoreMidi.notes.find((n) => n.id === pair.scoreId);
-      const pNote = perfMidi.notes.find((n) => n.id === pair.perfId);
-      if (!sNote || !pNote) return;
+    const panelH = height / 2;
+    const baseOpacity = (visibility === "half" ? 0.3 : 1) * 0.45;
+    const onsetOffset = 0.05;
+    const drawConnection = (score: MidiNote, perf: MidiNote, color: string,
+      selected: boolean, dashed = false) => {
+      const x1 = (score.start + onsetOffset - scoreViewState.scrollX) * scoreViewState.zoomX;
+      const x2 = (perf.start + onsetOffset - perfViewState.scrollX) * perfViewState.zoomX;
+      const y1 = panelH - (score.pitch - scoreViewState.scrollY + 0.5) * scoreViewState.zoomY;
+      const y2 = height - (perf.pitch - perfViewState.scrollY + 0.5) * perfViewState.zoomY;
+      // Keep crossing lines even when an endpoint is offscreen, within the
+      // original generous horizontal bounds.
+      if (!dashed && (x1 < -1000 || x1 > 5000 || x2 < -1000 || x2 > 5000)) return;
+      if ((x1 < -3 && x2 < -3) || (x1 > width + 3 && x2 > width + 3) ||
+          (y1 < -3 && y2 < -3) || (y1 > height + 3 && y2 > height + 3)) return;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = selected ? 3 : 1;
+      ctx.globalAlpha = selected ? 1 : baseOpacity;
+      if (dashed) ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      if (dashed) ctx.setLineDash([]);
+    };
 
-      const isSelected =
-        selectedNote &&
-        ((selectedNote.panel === "score" && selectedNote.id === sNote.id) ||
-          (selectedNote.panel === "perf" && selectedNote.id === pNote.id));
+    const from = scoreViewState.scrollX - 1000 / scoreViewState.zoomX - onsetOffset;
+    const to = scoreViewState.scrollX + 5000 / scoreViewState.zoomX - onsetOffset;
+    const start = timeBound<{ score: MidiNote }>(alignmentConnections, from, (c) => c.score.start);
+    const end = timeBound<{ score: MidiNote }>(alignmentConnections, to, (c) => c.score.start, true);
+    for (let i = start; i < end; i++) {
+      const { score, perf, color } = alignmentConnections[i];
+      const selected = !!selectedNote && (selectedNote.panel === "score"
+        ? selectedNote.id === score.id : selectedNote.id === perf.id);
+      drawConnection(score, perf, color, selected);
+    }
 
-      const hasGt = matchedGtAlignment.length > 0;
-      const isCorrect =
-        hasGt &&
-        matchedGtAlignment.some(
-          (gt) => gt.scoreId === pair.scoreId && gt.perfId === pair.perfId,
-        );
-
-      let color = isCorrect ? "#10b981" : hasGt ? "#facc15" : "#4ade80";
-      let strokeWidth = isSelected ? 3 : 1;
-      let lineOpacity = isSelected ? 1 : opacity * 0.45;
-
-      const onsetOffset = 0.05;
-      const x1 =
-        (sNote.start + onsetOffset - scoreViewState.scrollX) *
-        scoreViewState.zoomX;
-      const y1 =
-        panelH -
-        (sNote.pitch - scoreViewState.scrollY + 0.5) * scoreViewState.zoomY;
-      const x2 =
-        (pNote.start + onsetOffset - perfViewState.scrollX) *
-        perfViewState.zoomX;
-      const y2 =
-        panelH +
-        (panelH -
-          (pNote.pitch - perfViewState.scrollY + 0.5) * perfViewState.zoomY);
-
-      if (x1 < -1000 || x1 > 5000 || x2 < -1000 || x2 > 5000) return;
-
-      lines.push(
-        <line
-          key={`curr-${idx}`}
-          x1={x1}
-          y1={y1}
-          x2={x2}
-          y2={y2}
-          stroke={color}
-          strokeWidth={strokeWidth}
-          strokeOpacity={lineOpacity}
-          className="transition-all duration-300 ease-out"
-        />,
-      );
-    });
-
-    if (selectedNote && matchedGtAlignment.length > 0) {
-      const pair = matchedGtAlignment.find(
-        (gt) =>
-          (selectedNote.panel === "score" && gt.scoreId === selectedNote.id) ||
-          (selectedNote.panel === "perf" && gt.perfId === selectedNote.id),
-      );
-
-      if (pair) {
-        const sNote = scoreMidi.notes.find((n) => n.id === pair.scoreId);
-        const pNote = perfMidi.notes.find((n) => n.id === pair.perfId);
-        const isAlreadyDrawn = alignment.some(
-          (a) => a.scoreId === pair.scoreId && a.perfId === pair.perfId,
-        );
-
-        if (sNote && pNote && !isAlreadyDrawn) {
-          const x1 =
-            (sNote.start + 0.05 - scoreViewState.scrollX) *
-            scoreViewState.zoomX;
-          const y1 =
-            panelH -
-            (sNote.pitch - scoreViewState.scrollY + 0.5) * scoreViewState.zoomY;
-          const x2 =
-            (pNote.start + 0.05 - perfViewState.scrollX) * perfViewState.zoomX;
-          const y2 =
-            panelH +
-            (panelH -
-              (pNote.pitch - perfViewState.scrollY + 0.5) *
-                perfViewState.zoomY);
-          lines.push(
-            <line
-              key={`gt-selected`}
-              x1={x1}
-              y1={y1}
-              x2={x2}
-              y2={y2}
-              stroke="#ef4444"
-              strokeWidth={3}
-              strokeOpacity={1}
-              strokeDasharray="6,4"
-            />,
-          );
-        }
+    if (selectedNote) {
+      const pair = (selectedNote.panel === "score" ? gtPairIndex.byScore : gtPairIndex.byPerf)
+        .get(selectedNote.id);
+      if (pair && !pairIndex.keys.has(pairKey(pair.scoreId, pair.perfId))) {
+        const score = scoreNoteById.get(pair.scoreId);
+        const perf = perfNoteById.get(pair.perfId);
+        if (score && perf) drawConnection(score, perf, "#ef4444", true, true);
       }
     }
-    return lines;
-  }, [
-    alignment,
-    matchedAlignment,
-    matchedGtAlignment,
-    scoreMidi,
-    perfMidi,
-    scoreViewState,
-    perfViewState,
-    containerSize,
-    visibility,
-    selectedNote,
-  ]);
+    ctx.globalAlpha = 1;
+  }, [visibility, containerSize, alignmentConnections, scoreViewState, perfViewState,
+      selectedNote, gtPairIndex, pairIndex, scoreNoteById, perfNoteById]);
 
   const handleNoteClick = (n: MidiNote, panel: RollPanel) => {
     focusPanel(panel);
@@ -1342,8 +1306,12 @@ const App: React.FC = () => {
           ref={containerRef}
           className="flex-1 flex flex-col min-h-0 relative"
         >
-          <svg className="absolute inset-0 w-full h-full pointer-events-none z-30 drop-shadow-[0_0_10px_rgba(0,0,0,0.8)]">
-            {renderedLines}
+          <canvas
+            ref={alignmentCanvasRef}
+            className="absolute inset-0 w-full h-full pointer-events-none z-30"
+            aria-hidden="true"
+          />
+          <svg className="absolute inset-0 w-full h-full pointer-events-none z-30">
             {dragPreviewLine}
           </svg>
 
